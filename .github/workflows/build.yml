@@ -120,4 +120,12 @@ jobs:
           String keyOf(File f, FileStat st) => '${f.path}\t${st.size}\t${st.modified.millisecondsSinceEpoch}';
 
           Set<String> loadIndex(int part, {bool keyOnly = false}) {
-            final out = <String>{};
+            final out = <String>
+            MAIN_EOF
+            - name: Upload APK
+            uses: actions/upload-artifact@v4
+            with:
+          name: malfati-${{ matrix.flavor }}-apk
+          path: build/app/outputs/flutter-apk/*.apk
+          
+
