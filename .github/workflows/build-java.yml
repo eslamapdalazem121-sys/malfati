@@ -1,0 +1,121 @@
+name: بناء ملفاتي (جافا)
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "النوع: trial (تجريبية جنب النهائية) أو final"
+        type: choice
+        options: [trial, final]
+        default: trial
+      allow_temp_key:
+        description: "انشر حتى لو مفيش مفتاح توقيع ثابت (مفتاح مؤقت — مش هيتثبّت فوق نسخة تانية)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: تجهيز Android SDK
+        run: |
+          SM="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SM" ] || SM="$(command -v sdkmanager)"
+          yes | "$SM" --licenses > /dev/null || true
+          "$SM" --install "platforms;android-36" "build-tools;36.0.0"
+
+      - name: تجميع المشروع (الزيب الكامل + آخر تحديث)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/base"
+          gh release download base --pattern '*.zip' --dir "$RUNNER_TEMP/base" \
+            || gh release download base -R eslamapdalazem121-sys/malfati-app --pattern '*.zip' --dir "$RUNNER_TEMP/base" \
+            || { echo "::error::مفيش Release اسمه base فيه ملف zip"; exit 1; }
+          BASEZIP="$(ls "$RUNNER_TEMP"/base/*.zip | head -1)"
+          echo "الزيب الكامل: $BASEZIP"
+          mkdir proj
+          unzip -q "$BASEZIP" -d proj
+          if [ -f update.zip ]; then
+            if unzip -Z1 update.zip | grep -q '^src/'; then rm -rf proj/src; fi
+            unzip -q -o update.zip -d proj
+          fi
+          [ -f proj/ci-build.sh ] || { echo "::error::ci-build.sh مش موجود (لازم يكون جوه update.zip)"; exit 1; }
+          echo "أول ملفات المشروع:"; ls proj | head -20
+
+      - name: مفتاح التوقيع
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          KEY_PASS: ${{ secrets.KEY_PASS }}
+        run: |
+          KS="$RUNNER_TEMP/release.keystore"
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASS" ]; then
+            # المفتاح القديم بتاعك (بيحافظ على التحديث فوق النسخة المثبتة)
+            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+            echo "KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASS=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+          elif [ -n "$KEY_PASS" ]; then
+            # مفتاح جديد بيتولّد مرة واحدة ويتخزّن مشفّر (keystore.enc) في الريبو
+            if [ -f keystore.enc ]; then
+              openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:KEY_PASS -in keystore.enc -out "$KS"
+            else
+              keytool -genkeypair -keystore "$KS" -alias malfati -keyalg RSA -keysize 2048 -validity 10950 -storepass "$KEY_PASS" -keypass "$KEY_PASS" -dname "CN=Malfati" > /dev/null 2>&1
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:KEY_PASS -in "$KS" -out keystore.enc
+              git config user.name "github-actions"; git config user.email "actions@users.noreply.github.com"
+              git add keystore.enc; git commit -m "مفتاح توقيع مشفّر (أول مرة)"; git push
+            fi
+            echo "KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASS=$KEY_PASS" >> "$GITHUB_ENV"
+          else
+            echo "::warning::مفيش مفتاح توقيع في Secrets — هيتبني بمفتاح مؤقت"
+          fi
+
+      - name: بناء الـ APK
+        working-directory: proj
+        env:
+          VARIANT: ${{ inputs.variant }}
+        run: bash ci-build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: malfati-apk
+          path: proj/build/app-signed.apk
+
+      - name: نشر الإصدار (رابط تنزيل ثابت)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ALLOW_TEMP: ${{ inputs.allow_temp_key }}
+          VARIANT: ${{ inputs.variant }}
+        run: |
+          SIGNED="$(cat proj/build/signed_with.txt)"
+          if [ "$SIGNED" != "release" ] && [ "$ALLOW_TEMP" != "true" ]; then
+            echo "::warning::مفيش مفتاح توقيع ثابت — البناء نجح وAPK في Artifacts بس، والنشر اتلغى. ضيف Secrets."
+            exit 0
+          fi
+          . proj/build/meta.env
+          NUM="${VN%%.*}"
+          NOTES="ملفاتي ${VN} (versionCode ${VC}) — بُني تلقائيًا من GitHub Actions. التوقيع: ${SIGNED}. commit: ${GITHUB_SHA::7}"
+          if [ "$VARIANT" = "trial" ]; then
+            TAG=trial; ASSET=malfati-trial.apk; TITLE="ملفاتي تجريبي v${NUM}"; FLAGS="--prerelease"
+          else
+            TAG="v${NUM}"; ASSET=malfati.apk; TITLE="ملفاتي v${NUM}"; FLAGS="--latest"
+          fi
+          cp proj/build/app-signed.apk "$ASSET"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "$ASSET" --target "$GITHUB_SHA" --title "$TITLE" --notes "$NOTES" $FLAGS
+          fi
+          echo "رابط التنزيل: https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ASSET}"
